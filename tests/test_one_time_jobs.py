@@ -97,7 +97,6 @@ def test_storage_persists_run_at_and_terminal_execution(tmp_path: Path):
     assert not storage.has_terminal_execution("once-job")
     assert storage.get_executed_job_ids() == set()
 
-    # Non-terminal SKIPPED and FAILED records do not mark job as executed
     storage.record_execution(
         ExecutionRecord(
             id=None,
@@ -363,15 +362,30 @@ def test_schedule_policy_once_window_last_minute():
     assert daily.once_window_last_minute() is None
 
 
+class _StubDispatcher:
+    def __init__(self, result: tuple[bool, str]) -> None:
+        self.result = result
+
+    def dispatch(self, job: Job, dt: datetime) -> tuple[bool, str]:
+        return self.result
+
+
+class _RecordingNotifier:
+    def __init__(self) -> None:
+        self.notifications: list[tuple[str, str]] = []
+
+    def notify(self, title: str, message: str) -> None:
+        self.notifications.append((title, message))
+
+
 def test_once_job_retries_with_exponential_backoff_and_keeps_last_minute(tmp_path: Path):
     storage = SQLiteStorage(tmp_path / "retry.db")
     target = datetime(2026, 11, 15, 9, 0)
     job = _make_once_job(run_at=target, tolerance_mode=ToleranceMode.UNTIL_HOUR, tolerance_value=12)
     storage.save_job(job)
 
-    dispatcher = MagicMock()
-    dispatcher.dispatch.return_value = (False, "herdr window closed")
-    notifier = MagicMock()
+    dispatcher = _StubDispatcher((False, "herdr window closed"))
+    notifier = _RecordingNotifier()
     exec_uc = ExecuteJobUseCase(storage=storage, dispatcher=dispatcher, notifier=notifier)
     daemon_uc = DaemonSchedulerUseCase(storage=storage, execute_job_use_case=exec_uc)
     manage_uc = ManageJobsUseCase(storage=storage)
@@ -386,10 +400,9 @@ def test_once_job_retries_with_exponential_backoff_and_keeps_last_minute(tmp_pat
     assert attempts[:6] == ["09:00", "09:01", "09:03", "09:07", "09:15", "09:30"]
     assert attempts[-2:] == ["11:45", "11:59"]
     assert manage_uc.get_one_time_state(job) == "scheduled"
-    assert notifier.notify.call_count == 1
+    assert len(notifier.notifications) == 1
 
-    # Once a retry succeeds (e.g. force or within window), it transitions to executed and stops
-    dispatcher.dispatch.return_value = (True, "ok")
+    dispatcher.result = (True, "ok")
     status, _ = exec_uc.execute(job.id, now=datetime(2026, 11, 15, 11, 59), force=False)
     assert status == ExecutionStatus.SUCCESS
     assert manage_uc.get_one_time_state(job) == "executed"
@@ -402,9 +415,8 @@ def test_once_job_backoff_across_midnight_and_notification_dedup(tmp_path: Path)
     job = _make_once_job(run_at=target, tolerance_mode=ToleranceMode.WINDOW_HOURS, tolerance_value=2)
     storage.save_job(job)
 
-    dispatcher = MagicMock()
-    dispatcher.dispatch.return_value = (False, "target unavailable")
-    notifier = MagicMock()
+    dispatcher = _StubDispatcher((False, "target unavailable"))
+    notifier = _RecordingNotifier()
     exec_uc = ExecuteJobUseCase(storage=storage, dispatcher=dispatcher, notifier=notifier)
     daemon_uc = DaemonSchedulerUseCase(storage=storage, execute_job_use_case=exec_uc)
 
@@ -415,7 +427,6 @@ def test_once_job_backoff_across_midnight_and_notification_dedup(tmp_path: Path)
         if daemon_uc.tick(now=now):
             attempts.append(now.strftime("%d %H:%M"))
 
-    # Backoff continues smoothly across midnight (23:45 -> 00:00, not reset to 00:00/00:01)
     assert attempts == [
         "15 23:30",
         "15 23:31",
@@ -430,7 +441,7 @@ def test_once_job_backoff_across_midnight_and_notification_dedup(tmp_path: Path)
         "16 01:15",
         "16 01:29",
     ]
-    assert notifier.notify.call_count == 1
+    assert len(notifier.notifications) == 1
 
 
 def test_once_job_pre_window_manual_failure_does_not_delay_scheduled_run(tmp_path: Path):
@@ -449,7 +460,12 @@ def test_once_job_pre_window_manual_failure_does_not_delay_scheduled_run(tmp_pat
             details="manual test failure",
         )
     )
-    daemon_uc = DaemonSchedulerUseCase(storage=storage, execute_job_use_case=MagicMock())
+    exec_uc = ExecuteJobUseCase(
+        storage=storage,
+        dispatcher=_StubDispatcher((True, "ok")),
+        notifier=_RecordingNotifier(),
+    )
+    daemon_uc = DaemonSchedulerUseCase(storage=storage, execute_job_use_case=exec_uc)
     assert daemon_uc.is_job_due(job, datetime(2026, 11, 15, 9, 0, 1)) is True
 
 
@@ -459,9 +475,11 @@ def test_once_job_exact_tolerance_keeps_last_minute(tmp_path: Path):
     job = _make_once_job(run_at=target, tolerance_mode=ToleranceMode.EXACT)
     storage.save_job(job)
 
-    dispatcher = MagicMock()
-    dispatcher.dispatch.return_value = (False, "err")
-    exec_uc = ExecuteJobUseCase(storage=storage, dispatcher=dispatcher, notifier=MagicMock())
+    exec_uc = ExecuteJobUseCase(
+        storage=storage,
+        dispatcher=_StubDispatcher((False, "err")),
+        notifier=_RecordingNotifier(),
+    )
     daemon_uc = DaemonSchedulerUseCase(storage=storage, execute_job_use_case=exec_uc)
 
     jitter = timedelta(milliseconds=350)
@@ -507,5 +525,4 @@ def test_once_job_calculate_next_job_run_reflects_backoff_and_ignores_leftover_e
             )
         )
 
-    # 3 failures -> 4-minute backoff (09:03 + 4m = 09:07), not capped by leftover end_time 09:05
     assert calculate_next_job_run(job, datetime(2026, 11, 15, 9, 4, 10), storage) == datetime(2026, 11, 15, 9, 7, 2)
