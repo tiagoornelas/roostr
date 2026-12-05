@@ -97,7 +97,6 @@ class DaemonSchedulerUseCase:
         if not job.schedule.is_within_window(now):
             return False
 
-        # 3. One-time completion check (before backoff to avoid unnecessary history queries)
         if job.schedule.frequency == ScheduleFrequency.ONCE and self.storage.has_terminal_execution(job.id):
             return False
 

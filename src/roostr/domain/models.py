@@ -213,7 +213,6 @@ class SchedulePolicy:
         return end_dt is not None and target <= dt < end_dt
 
     def once_window_last_minute(self) -> datetime | None:
-        """Return the last minute (inclusive) at which a ONCE tolerance window accepts a run."""
         end_dt = self._once_window_end()
         if end_dt is None:
             return None
