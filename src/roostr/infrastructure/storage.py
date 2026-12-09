@@ -1,4 +1,5 @@
 import json
+import logging
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime, time
@@ -15,6 +16,8 @@ from roostr.domain.enums import (
     TriggerType,
 )
 from roostr.domain.models import (
+    ALERT_AFTER_MINUTES_MAX,
+    ALERT_AFTER_MINUTES_MIN,
     AgentAction,
     BackgroundTargetConfig,
     CommandAction,
@@ -27,6 +30,8 @@ from roostr.domain.models import (
     parse_time_string,
     parse_times_list,
 )
+
+logger = logging.getLogger("roostr.storage")
 
 
 class SQLiteStorage:
@@ -72,7 +77,8 @@ class SQLiteStorage:
                     interval_value INTEGER NOT NULL DEFAULT 1,
                     start_time TEXT,
                     end_time TEXT,
-                    run_at TEXT
+                    run_at TEXT,
+                    alert_after_minutes INTEGER
                 );
 
                 CREATE TABLE IF NOT EXISTS executions (
@@ -118,6 +124,8 @@ class SQLiteStorage:
                 conn.execute("ALTER TABLE jobs ADD COLUMN end_time TEXT")
             if "run_at" not in columns:
                 conn.execute("ALTER TABLE jobs ADD COLUMN run_at TEXT")
+            if "alert_after_minutes" not in columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN alert_after_minutes INTEGER")
 
             conn.execute(
                 """
@@ -147,8 +155,9 @@ class SQLiteStorage:
                     id, name, cwd, command, days_of_week, time_of_day,
                     tolerance_mode, tolerance_value, target_type, target_config,
                     is_paused, created_at, folder, action_type, harness, prompt,
-                    frequency, interval_value, start_time, end_time, run_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    frequency, interval_value, start_time, end_time, run_at,
+                    alert_after_minutes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     cwd = excluded.cwd,
@@ -168,7 +177,8 @@ class SQLiteStorage:
                     interval_value = excluded.interval_value,
                     start_time = excluded.start_time,
                     end_time = excluded.end_time,
-                    run_at = excluded.run_at
+                    run_at = excluded.run_at,
+                    alert_after_minutes = excluded.alert_after_minutes
                 """,
                 (
                     job.id,
@@ -192,6 +202,7 @@ class SQLiteStorage:
                     start_time_str,
                     end_time_str,
                     run_at_str,
+                    job.alert_after_minutes,
                 ),
             )
 
@@ -423,6 +434,32 @@ class SQLiteStorage:
                 for row in rows
             ]
 
+    def get_executions_on_date(self, job_id: str, target_date: date) -> list[ExecutionRecord]:
+        start_ts = datetime.combine(target_date, time.min).isoformat()
+        end_ts = datetime.combine(target_date, time.max).isoformat()
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM executions
+                WHERE job_id = ?
+                  AND timestamp >= ?
+                  AND timestamp <= ?
+                ORDER BY timestamp DESC, id DESC
+                """,
+                (job_id, start_ts, end_ts),
+            ).fetchall()
+            return [
+                ExecutionRecord(
+                    id=row["id"],
+                    job_id=row["job_id"],
+                    timestamp=datetime.fromisoformat(row["timestamp"]),
+                    trigger_type=TriggerType(row["trigger_type"]),
+                    status=ExecutionStatus(row["status"]),
+                    details=row["details"],
+                )
+                for row in rows
+            ]
+
     def has_succeeded_on_date(self, job_id: str, target_date: date) -> bool:
         start_ts = datetime.combine(target_date, time.min).isoformat()
         end_ts = datetime.combine(target_date, time.max).isoformat()
@@ -499,6 +536,25 @@ class SQLiteStorage:
             )
         return TerminalTargetConfig()
 
+    def _read_alert_after_minutes(self, row: sqlite3.Row) -> int | None:
+        raw = row["alert_after_minutes"] if "alert_after_minutes" in row.keys() else None
+        if raw is None:
+            return None
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            value = None
+        if value is None or not (ALERT_AFTER_MINUTES_MIN <= value <= ALERT_AFTER_MINUTES_MAX):
+            logger.warning(
+                "Ignoring invalid alert_after_minutes=%r for job '%s' (expected %d-%d); treating it as off",
+                raw,
+                row["id"],
+                ALERT_AFTER_MINUTES_MIN,
+                ALERT_AFTER_MINUTES_MAX,
+            )
+            return None
+        return value
+
     def _row_to_job(self, row: sqlite3.Row) -> Job:
         times_of_day = parse_times_list(row["time_of_day"])
         time_of_day = times_of_day[0] if times_of_day else time(8, 0)
@@ -543,4 +599,5 @@ class SQLiteStorage:
             is_paused=bool(row["is_paused"]),
             created_at=datetime.fromisoformat(row["created_at"]),
             folder=folder,
+            alert_after_minutes=self._read_alert_after_minutes(row),
         )
