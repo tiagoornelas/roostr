@@ -152,7 +152,10 @@ class JobListItem(ListItem):
 
         target_name = "Herdr"
         if isinstance(self.job.target, HerdrTargetConfig):
-            target_name = f"Herdr ({self.job.target.space})" if self.job.target.space else "Herdr"
+            if self.job.target.sends_to_named_terminal:
+                target_name = f"Herdr → {self.job.target.terminal}"
+            else:
+                target_name = f"Herdr ({self.job.target.space})" if self.job.target.space else "Herdr"
         elif isinstance(self.job.target, BackgroundTargetConfig):
             target_name = self.msg.target_opt_background_short
         elif isinstance(self.job.target, TerminalTargetConfig):
@@ -1210,6 +1213,8 @@ class DashboardScreen(Screen):
         # Format target
         if isinstance(job.target, TerminalTargetConfig):
             target_str = f"{self.msg.target_opt_terminal} (App: {job.target.app.value})"
+        elif isinstance(job.target, HerdrTargetConfig) and job.target.sends_to_named_terminal:
+            target_str = f"{self.msg.target_opt_herdr} (Terminal: '{job.target.terminal}')"
         elif isinstance(job.target, HerdrTargetConfig):
             reuse_suffix = ""
             if job.target.reuse_open_tab:
