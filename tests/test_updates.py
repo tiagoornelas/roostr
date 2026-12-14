@@ -248,6 +248,85 @@ def test_github_release_adapter_parses_handles_network_error_and_preserves_host_
         GitHubReleaseAdapter().fetch_latest_release()
 
 
+def test_github_release_adapter_falls_back_to_public_redirect_on_http_error():
+    seen_requests: list[tuple[str, str | None]] = []
+
+    class _RedirectResp(io.BytesIO):
+        def __init__(self, final_url: str):
+            super().__init__(b"")
+            self._final_url = final_url
+
+        def geturl(self) -> str:
+            return self._final_url
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _rate_limited_opener(req, timeout):
+        seen_requests.append((req.full_url, req.get_method()))
+        if "api.github.com" in req.full_url:
+            raise urllib.error.HTTPError(req.full_url, 403, "rate limit exceeded", hdrs=None, fp=None)
+        return _RedirectResp("https://github.com/tiagoornelas/roostr/releases/tag/v0.9.0")
+
+    rel = GitHubReleaseAdapter(opener=_rate_limited_opener).fetch_latest_release()
+    assert rel is not None
+    assert rel.version == "v0.9.0"
+    assert rel.title == "v0.9.0"
+    assert rel.url == "https://github.com/tiagoornelas/roostr/releases/tag/v0.9.0"
+    assert rel.notes == ""
+    assert seen_requests == [
+        ("https://api.github.com/repos/tiagoornelas/roostr/releases/latest", "GET"),
+        ("https://github.com/tiagoornelas/roostr/releases/latest", "HEAD"),
+    ]
+
+    # Pure offline URLError does not waste a second timeout on the fallback host.
+    offline_calls = 0
+
+    def _offline_opener(req, timeout):
+        nonlocal offline_calls
+        offline_calls += 1
+        raise urllib.error.URLError("offline")
+
+    assert GitHubReleaseAdapter(opener=_offline_opener).fetch_latest_release() is None
+    assert offline_calls == 1
+
+    # Fallback URL without /releases/tag/<tag> returns None instead of a bogus version.
+    def _bad_redirect_opener(req, timeout):
+        if "api.github.com" in req.full_url:
+            raise urllib.error.HTTPError(req.full_url, 403, "rate limit exceeded", hdrs=None, fp=None)
+        return _RedirectResp("https://github.com/tiagoornelas/roostr/releases")
+
+    assert GitHubReleaseAdapter(opener=_bad_redirect_opener).fetch_latest_release() is None
+
+
+def test_github_release_adapter_sends_bearer_token_from_env(monkeypatch):
+    payload = json.dumps({"tag_name": "v0.9.0", "name": "v0.9.0", "html_url": "", "body": ""}).encode("utf-8")
+    captured_headers: list[dict[str, str]] = []
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _opener(req, timeout):
+        captured_headers.append(dict(req.header_items()))
+        return _FakeResp(payload)
+
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    assert GitHubReleaseAdapter(opener=_opener).fetch_latest_release() is not None
+    assert "Authorization" not in captured_headers[-1]
+
+    monkeypatch.setenv("GH_TOKEN", "ghp_test_token")
+    assert GitHubReleaseAdapter(opener=_opener).fetch_latest_release() is not None
+    assert captured_headers[-1].get("Authorization") == "Bearer ghp_test_token"
+
+
 def test_package_installer_adapter_detects_all_install_methods_and_runs_upgrade():
     pypi = PackageInstallerAdapter(
         direct_url_reader=lambda: None,
