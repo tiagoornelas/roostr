@@ -129,6 +129,12 @@ class Messages:
     lbl_herdr_open_if_missing_hint: str
     lbl_herdr_terminal: str
     lbl_herdr_terminal_hint: str
+    lbl_alert_after_minutes: str
+    lbl_alert_after_minutes_hint: str
+    lbl_prop_alert: str
+    alert_after_desc: str
+    err_invalid_alert_after_minutes: str
+    warn_alert_exceeds_run_window: str
     lbl_frequency: str
     freq_opt_daily: str
     freq_opt_interval_hours: str

@@ -17,6 +17,7 @@ from roostr.domain.enums import (
     ToleranceMode,
 )
 from roostr.domain.models import (
+    ALERT_AFTER_MINUTES_MAX,
     AgentAction,
     BackgroundTargetConfig,
     CommandAction,
@@ -370,6 +371,8 @@ def job_show(ctx: click.Context, job_id: str, json_output: bool, db: Path | None
     click.echo(f"Folder:       {job.folder or '(none)'}")
     click.echo(f"Working Dir:  {job.cwd}")
     click.echo(f"Created At:   {job.created_at.strftime('%Y-%m-%d %H:%M:%S')}")
+    if job.alert_after_minutes is not None:
+        click.echo(f"Alert After:  {job.alert_after_minutes} min without success")
     click.echo()
     click.echo("Action:")
     click.echo(f"  Type:       {job.action.action_type.value}")
@@ -486,6 +489,12 @@ def job_show(ctx: click.Context, job_id: str, json_output: bool, db: Path | None
 )
 @click.option("--keep-open/--no-keep-open", default=True, help="Keep terminal window open after run.")
 @click.option("--notify/--no-notify", default=True, help="Show desktop notification on background run.")
+@click.option(
+    "--alert-after-minutes",
+    type=click.IntRange(min=0, max=ALERT_AFTER_MINUTES_MAX),
+    default=None,
+    help="Desktop alert once when scheduled runs have not succeeded for N minutes (failures or skips, same day; 1-1439). Off by default; 0 = off.",
+)
 @click.option("--paused", is_flag=True, default=False, help="Create job in paused state.")
 @click.option("--json", "json_output", is_flag=True, help="Output created job as JSON.")
 @click.option("--db", type=click.Path(path_type=Path), default=None, help="Custom path to SQLite database.")
@@ -517,6 +526,7 @@ def job_create(
     terminal_app: str,
     keep_open: bool,
     notify: bool,
+    alert_after_minutes: int | None,
     paused: bool,
     json_output: bool,
     db: Path | None,
@@ -605,16 +615,28 @@ def job_create(
         action=action,
         is_paused=paused,
         folder=folder,
+        alert_after_minutes=alert_after_minutes or None,
     )
 
     use_case.create_job(new_job)
     _warn_open_tab_if_missing_without_reuse(new_job.target)
     _note_herdr_terminal_options(ctx, new_job.target, herdr_terminal)
+    _warn_alert_exceeds_run_window(new_job)
 
     if json_output:
         click.echo(json.dumps(new_job.to_dict(), indent=2))
     else:
         click.echo(f"✓ Created job '{new_job.name}' (id: {new_job.id})")
+
+
+def _warn_alert_exceeds_run_window(job: Job) -> None:
+    if job.alert_exceeds_run_window:
+        click.echo(
+            f"Warning: --alert-after-minutes {job.alert_after_minutes} is longer than this job can keep "
+            f"running in one day ({job.schedule.longest_run_span_minutes()} min between its first and last "
+            "accepted run), so the alert will not fire. The setting was saved anyway.",
+            err=True,
+        )
 
 
 def _validate_herdr_terminal_option(herdr_terminal: str | None) -> None:
@@ -720,6 +742,12 @@ def _warn_open_tab_if_missing_without_reuse(target: object) -> None:
 )
 @click.option("--keep-open/--no-keep-open", default=None, help="Keep terminal open after run.")
 @click.option("--notify/--no-notify", default=None, help="Notify on background run.")
+@click.option(
+    "--alert-after-minutes",
+    type=click.IntRange(min=0, max=ALERT_AFTER_MINUTES_MAX),
+    default=None,
+    help="Desktop alert once when scheduled runs have not succeeded for N minutes (1-1439). 0 turns the alert off.",
+)
 @click.option("--json", "json_output", is_flag=True, help="Output updated job as JSON.")
 @click.option("--db", type=click.Path(path_type=Path), default=None, help="Custom path to SQLite database.")
 @click.pass_context
@@ -748,6 +776,7 @@ def job_update(
     terminal_app: str | None,
     keep_open: bool | None,
     notify: bool | None,
+    alert_after_minutes: int | None,
     json_output: bool,
     db: Path | None,
 ) -> None:
@@ -773,6 +802,9 @@ def job_update(
             job.folder = None
         else:
             job.folder = folder
+
+    if alert_after_minutes is not None:
+        job.alert_after_minutes = alert_after_minutes or None
 
     # Update Action
     if command is not None:
@@ -878,6 +910,7 @@ def job_update(
             f"pass --herdr-terminal {cleared_terminal} to keep it.",
             err=True,
         )
+    _warn_alert_exceeds_run_window(job)
 
     if json_output:
         click.echo(json.dumps(job.to_dict(), indent=2))
