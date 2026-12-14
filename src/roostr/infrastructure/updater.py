@@ -1,5 +1,6 @@
 import importlib.metadata
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -16,8 +17,18 @@ from roostr.domain.enums import InstallMethod
 from roostr.domain.models import InstallInfo, ReleaseInfo
 
 GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/tiagoornelas/roostr/releases/latest"
+GITHUB_WEB_LATEST_RELEASE_URL = "https://github.com/tiagoornelas/roostr/releases/latest"
 GITHUB_REPO_GIT_URL = "git+https://github.com/tiagoornelas/roostr.git"
 DEFAULT_HTTP_TIMEOUT_SECONDS = 2.0
+
+
+def _extract_release_tag_from_url(url: str) -> str | None:
+    path = urlparse(url).path
+    marker = "/releases/tag/"
+    if marker not in path:
+        return None
+    tag = unquote(path.split(marker, 1)[1]).strip("/")
+    return tag or None
 
 
 class GitHubReleaseAdapter(ReleaseLookupPort):
@@ -26,33 +37,58 @@ class GitHubReleaseAdapter(ReleaseLookupPort):
         url: str = GITHUB_LATEST_RELEASE_URL,
         timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
         opener: Callable[..., object] | None = None,
+        fallback_url: str = GITHUB_WEB_LATEST_RELEASE_URL,
     ):
         self._url = url
         self._timeout = timeout
         self._opener = opener or urllib.request.urlopen
+        self._fallback_url = fallback_url
 
     def fetch_latest_release(self) -> ReleaseInfo | None:
-        req = urllib.request.Request(
-            self._url,
-            headers={
-                "Accept": "application/vnd.github+json",
-                "User-Agent": f"roostr/{__version__}",
-            },
-        )
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"roostr/{__version__}",
+        }
+        token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        req = urllib.request.Request(self._url, headers=headers)
         try:
             with self._opener(req, timeout=self._timeout) as resp:  # type: ignore[attr-defined]
                 payload = json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, OSError, TimeoutError, ValueError, KeyError):
+        except urllib.error.HTTPError:
+            return self._fetch_latest_from_redirect()
+        except (urllib.error.URLError, OSError, TimeoutError):
             return None
+        except (ValueError, KeyError):
+            return self._fetch_latest_from_redirect()
 
         if not isinstance(payload, dict) or not payload.get("tag_name"):
-            return None
+            return self._fetch_latest_from_redirect()
 
         tag = str(payload["tag_name"]).strip()
         title = str(payload.get("name") or tag).strip()
         html_url = str(payload.get("html_url") or "").strip()
         body = str(payload.get("body") or "").strip()
         return ReleaseInfo(version=tag, title=title, url=html_url, notes=body)
+
+    def _fetch_latest_from_redirect(self) -> ReleaseInfo | None:
+        req = urllib.request.Request(
+            self._fallback_url,
+            method="HEAD",
+            headers={"User-Agent": f"roostr/{__version__}"},
+        )
+        try:
+            with self._opener(req, timeout=self._timeout) as resp:  # type: ignore[attr-defined]
+                final_url = str(resp.geturl() or "").strip()
+        except (urllib.error.URLError, OSError, TimeoutError, AttributeError):
+            return None
+
+        tag = _extract_release_tag_from_url(final_url)
+        if not tag:
+            return None
+        return ReleaseInfo(version=tag, title=tag, url=final_url, notes="")
 
 
 def _read_direct_url_json(package_name: str = "roostr") -> dict | None:
