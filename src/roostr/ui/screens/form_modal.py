@@ -36,6 +36,7 @@ from roostr.domain.models import (
     SchedulePolicy,
     TargetConfig,
     TerminalTargetConfig,
+    normalize_herdr_terminal,
     parse_datetime_string,
     parse_time_string,
     parse_times_list,
@@ -592,6 +593,19 @@ class JobFormModal(ModalScreen[Job | None]):
                             )
                             yield Label(self.msg.lbl_herdr_open_if_missing_hint, classes="field-hint")
 
+                            yield Label(self.msg.lbl_herdr_terminal, classes="field-label")
+                            herdr_terminal = (
+                                self.job.target.terminal or ""
+                                if isinstance(self.job and self.job.target, HerdrTargetConfig)
+                                else ""
+                            )
+                            yield Input(
+                                placeholder="my-agent",
+                                id="inp-herdr-terminal",
+                                value=herdr_terminal,
+                            )
+                            yield Label(self.msg.lbl_herdr_terminal_hint, classes="field-hint")
+
                         with Vertical(id="target-background-box", classes="target-box"):
                             yield Label(self.msg.lbl_bg_log, classes="field-label")
                             bg_log = (
@@ -852,6 +866,11 @@ class JobFormModal(ModalScreen[Job | None]):
             tab_template = self.query_one("#inp-herdr-tab", Input).value.strip() or "{job.name} {DD}/{MM}"
             reuse_open_tab = self.query_one("#chk-herdr-reuse-tab", Checkbox).value
             open_tab_if_missing = self.query_one("#chk-herdr-open-if-missing", Checkbox).value
+            try:
+                herdr_terminal = normalize_herdr_terminal(self.query_one("#inp-herdr-terminal", Input).value)
+            except ValueError:
+                error_label.update(self.msg.err_invalid_herdr_terminal)
+                return
             keep_open = (
                 self.job.target.keep_open if (self.job and isinstance(self.job.target, HerdrTargetConfig)) else True
             )
@@ -861,6 +880,7 @@ class JobFormModal(ModalScreen[Job | None]):
                 keep_open=keep_open,
                 reuse_open_tab=reuse_open_tab,
                 open_tab_if_missing=open_tab_if_missing,
+                terminal=herdr_terminal,
             )
         elif target_type == "background":
             target = BackgroundTargetConfig(notify_on_complete=True)
